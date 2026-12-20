@@ -1,67 +1,99 @@
-# Clover Theme Manager (Linux CLI)
+<div align="center">
 
-An interactive, distribution-agnostic Bash CLI tool to automatically mount EFI, switch, install, and manage **Clover EFI Bootloader** themes directly from Linux without manually mounting partitions or editing `config.plist` by hand.
+# 🍀 Clover Theme Manager
 
-## Features
+**Manage Clover bootloader themes straight from Linux.**
+No manual EFI mounting. No hand-editing `config.plist`.
 
-- **Auto EFI Detection & Safe Mounting:** Automatically finds your EFI System Partition (ESP) via GPT GUID, mounts it safely if unmounted, and unmounts it upon exit.
-- **One-Command Setup & Cleanup:** Installs the binary, configures the `clover-theme` shell alias automatically for Bash/Zsh, and optionally removes the cloned installer directory when finished.
-- **Official Theme Collection Support:** Optionally downloads and extracts the official `CloverHackyColor/CloverThemes` repository (~200MB) into your local archive (`~/.clover-themes-archive`) during installation so you don't fill up your small EFI partition.
-- **Safe Theme Deletion & Fallback:** Delete unused themes from EFI. Deleting the active theme prompts you to switch to another installed theme or safely falls back to Clover's `embedded` theme.
-- **Automatic Config Backup:** Saves a `config.plist.bak` backup before every modification.
-- **Built-in Uninstaller:** Remove the tool, shell aliases, and optionally your local theme archive directly from the main menu or via `uninstall.sh`.
+![Shell](https://img.shields.io/badge/shell-bash-4EAA25?logo=gnubash&logoColor=white)
+![Platform](https://img.shields.io/badge/platform-Linux-FCC624?logo=linux&logoColor=black)
+![License](https://img.shields.io/badge/license-MIT-blue)
 
-## Prerequisites
+</div>
 
-- `bash`, `util-linux` (`lsblk`, `mount`), `awk`, `sed` (Pre-installed on almost all Linux distributions)
-- `git` (Required if you want the installer to automatically download the official `CloverThemes` collection)
+---
 
-## Quick Installation
+## ✨ Features
 
-1. Clone the repository:
-   ```bash
-   git clone https://github.com/burakceyy/clover-theme-manager
-   cd clover-theme-manager
-   ```
+|     |     |
+| --- | --- |
+| 🔍 **Multi-EFI detection** | Finds every EFI System Partition (GPT GUID, with a FAT32 fallback) and shows which ones contain Clover. |
+| 🔌 **Auto-mount & safe unmount** | Mounts unmounted EFI partitions for you, unmounts the ones without Clover right away, and cleans up everything it mounted on exit. |
+| 🔀 **Switch EFI on the fly** | Rescan and jump to another EFI partition from the menu, no restart needed. |
+| 🎨 **Theme management** | Switch, install, delete, or reset themes with a simple numbered menu. |
+| 📦 **Local theme archive** | Optionally downloads the official [CloverThemes](https://github.com/CloverHackyColor/CloverThemes) collection (~200 MB) to `~/.clover-themes-archive`, so your small EFI partition stays free. |
+| 🛡️ **Safe deletion** | Deleting the active theme offers another installed theme or falls back to Clover's `embedded` theme. |
+| 💾 **Automatic backup** | Saves `config.plist.bak` before every change. |
+| 🧹 **Built-in uninstaller** | Removes the script, shell alias, and optionally your archive. |
 
-2. Run the automated installer:
-   ```bash
-   chmod +x install.sh
-   sudo ./install.sh
-   ```
-   *(During setup, you will be asked if you want to download the official CloverThemes collection and whether to delete the cloned installer folder afterward.)*
+## 📋 Requirements
 
-3. Reload your shell configuration (or restart your terminal):
-   ```bash
-   source ~/.bashrc   # or source ~/.zshrc
-   ```
+- `bash`, `util-linux` (`lsblk`, `mount`), `awk`, `sed`: preinstalled on almost every distro
+- `git`: only needed if you want the installer to download the official theme collection
+- Root access (`sudo`)
 
-## Usage
+## 🚀 Installation
 
-Run the manager from any directory simply by typing:
+```bash
+git clone https://github.com/burakceyy/clover-theme-manager
+cd clover-theme-manager
+chmod +x install.sh
+sudo ./install.sh
+```
+
+The installer will ask whether to download the official theme collection and whether to delete the cloned folder afterward. When it finishes, reload your shell:
+
+```bash
+source ~/.bashrc   # or: source ~/.zshrc
+```
+
+## 🕹️ Usage
+
+Run from any directory:
 
 ```bash
 clover-theme
 ```
 
-### Menu Options
-1. **Select an installed theme from EFI** — Switch between themes currently located in `EFI/CLOVER/themes/`.
-2. **Install a new theme from local archive** — Copy a theme from `~/.clover-themes-archive` to EFI and optionally activate it immediately.
-3. **Delete a theme from EFI** — Remove a theme folder from your EFI partition.
-4. **Reset to default (embedded) theme** — Revert `config.plist` to Clover's built-in fallback theme.
-5. **Uninstall Clover Theme Manager** — Cleanly remove the installed script, aliases, and optionally the local archive.
+If your system has several EFI partitions with Clover, the tool lists them and asks which one to use:
 
-## Uninstallation
+```
+EFI Partitions found:
+  1) /dev/nvme0n1p1 (512M, Samsung SSD) - Clover found
+  2) /dev/sda1 (200M, Toshiba HDD) - Clover found
+  3) /dev/sdb1 (512M, USB Disk) - no Clover
+```
 
-You can uninstall the tool in two ways:
+With a single Clover installation it is selected automatically.
 
-- **Option A (From the CLI Menu):** Run `clover-theme` and select **5) Uninstall Clover Theme Manager**.
-- **Option B (Using `uninstall.sh`):** If you kept the cloned repository, run:
+### Menu
+
+| #   | Option | What it does |
+| --- | --- | --- |
+| 1   | **Select an installed theme** | Activate a theme from `EFI/CLOVER/themes/`. |
+| 2   | **Install from local archive** | Copy a theme from `~/.clover-themes-archive` to EFI, optionally activating it. |
+| 3   | **Delete a theme** | Remove a theme folder from the EFI partition. |
+| 4   | **Reset to default** | Set the `embedded` fallback theme. |
+| 5   | **Uninstall** | Remove the tool, alias, and optionally the archive. |
+| 6   | **Switch EFI partition** | Rescan and switch to another EFI with Clover. |
+| 0   | **Exit** | Unmounts anything the tool mounted and quits. |
+
+### Adding your own themes
+
+Drop any extracted Clover theme folder (it must contain a `theme.plist`) into `~/.clover-themes-archive`, then use option **2** to install it.
+
+## 🗑️ Uninstallation
+
+- **From the menu:** run `clover-theme` and choose **5**.
+  
+- **With the script:** from the cloned repository, run
+  
   ```bash
   chmod +x uninstall.sh
   sudo ./uninstall.sh
   ```
+  
 
-## License
+## 📄 License
 
-This project is open-source and available under the [MIT License](LICENSE).
+Released under the [MIT License](LICENSE).
