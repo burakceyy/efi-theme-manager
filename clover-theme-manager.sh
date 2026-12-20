@@ -1,62 +1,195 @@
 #!/bin/bash
 
+
 cd /tmp 2>/dev/null || exit 1
 REAL_USER="${SUDO_USER:-$USER}"
 REAL_HOME=$(getent passwd "$REAL_USER" | cut -d: -f6)
 ARCHIVE_DIR="$REAL_HOME/.clover-themes-archive"
 INSTALL_PATH="/usr/local/bin/clover-theme-manager"
 
-TEMP_MOUNT="/tmp/clover-efi-mount"
+TEMP_MOUNT_BASE="/tmp/clover-efi-mount"
+ESP_GUID="c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
+
+# Per-partition state (parallel arrays, same index = same partition)
+ESP_DEVS=()      # /dev/sda1
+ESP_DESC=()      # "512M, Samsung SSD 970"
+ESP_MOUNTS=()    # mount point ("" if not mounted)
+ESP_AUTO=()      # 1 if this script mounted it (and must unmount it)
+ESP_STATE=()     # ok | noclover | failed
+
 MOUNT_POINT=""
-AUTO_MOUNTED=0
+EFI_PART=""
+CLOVER_DIR=""
+THEMES_DIR=""
+CONFIG_FILE=""
 
 if [ "$EUID" -ne 0 ]; then
   echo "Error: Please run this script with 'sudo' (or use the 'clover-theme' alias)."
   exit 1
 fi
 
+unmount_auto_mounts() {
+  local i
+  for i in "${!ESP_DEVS[@]}"; do
+    if [ "${ESP_AUTO[$i]}" = "1" ] && [ -n "${ESP_MOUNTS[$i]}" ]; then
+      umount "${ESP_MOUNTS[$i]}" 2>/dev/null
+      rmdir "${ESP_MOUNTS[$i]}" 2>/dev/null
+      echo "Info: ${ESP_DEVS[$i]} safely unmounted."
+      ESP_AUTO[$i]=0
+      ESP_MOUNTS[$i]=""
+    fi
+  done
+}
+
 cleanup() {
-  if [ "$AUTO_MOUNTED" -eq 1 ] && [ -n "$MOUNT_POINT" ]; then
-    umount "$MOUNT_POINT" 2>/dev/null
-    rmdir "$MOUNT_POINT" 2>/dev/null
-    echo "Info: EFI partition safely unmounted."
-  fi
+  unmount_auto_mounts
 }
 trap cleanup EXIT
 
-# Locate EFI System Partition
-EFI_PART=$(lsblk -lnpo NAME,PARTTYPE | grep -i "c12a7328-f81f-11d2-ba4b-00a0c93EC93B" | awk '{print $1}' | head -n 1)
-if [ -z "$EFI_PART" ]; then
-  EFI_PART=$(lsblk -lnpo NAME,FSTYPE | grep -iE "vfat|fat32" | awk '{print $1}' | head -n 1)
-fi
+# Find every EFI System Partition (GPT GUID first, FAT32 fallback),
+# auto-mount the unmounted ones and check which of them hold Clover.
+detect_esps() {
+  ESP_DEVS=(); ESP_DESC=(); ESP_MOUNTS=(); ESP_AUTO=(); ESP_STATE=()
 
-if [ -z "$EFI_PART" ]; then
+  local pass line NAME PARTTYPE SIZE FSTYPE PKNAME MOUNTPOINT model
+  for pass in guid fat; do
+    while IFS= read -r line; do
+      eval "$line"
+      if [ "$pass" = "guid" ]; then
+        [ "${PARTTYPE,,}" = "$ESP_GUID" ] || continue
+      else
+        [[ "${FSTYPE,,}" =~ ^(vfat|fat32)$ ]] || continue
+      fi
+      model=""
+      [ -n "$PKNAME" ] && model=$(lsblk -dno MODEL "$PKNAME" 2>/dev/null | xargs)
+      ESP_DEVS+=("$NAME")
+      ESP_DESC+=("${SIZE}${model:+, $model}")
+      ESP_MOUNTS+=("$MOUNTPOINT")
+      # A mount under our temp base means an earlier scan mounted it: we own it
+      if [[ "$MOUNTPOINT" == "$TEMP_MOUNT_BASE"-* ]]; then
+        ESP_AUTO+=(1)
+      else
+        ESP_AUTO+=(0)
+      fi
+      ESP_STATE+=("")
+    done < <(lsblk -Pnpo NAME,PARTTYPE,SIZE,FSTYPE,PKNAME,MOUNTPOINT)
+    [ ${#ESP_DEVS[@]} -gt 0 ] && break
+  done
+
+  local i mp
+  for i in "${!ESP_DEVS[@]}"; do
+    if [ -z "${ESP_MOUNTS[$i]}" ]; then
+      mp="${TEMP_MOUNT_BASE}-$(basename "${ESP_DEVS[$i]}")"
+      mkdir -p "$mp"
+      if mount "${ESP_DEVS[$i]}" "$mp" 2>/dev/null; then
+        ESP_MOUNTS[$i]="$mp"
+        ESP_AUTO[$i]=1
+      else
+        rmdir "$mp" 2>/dev/null
+        ESP_STATE[$i]="failed"
+        continue
+      fi
+    fi
+
+    mp="${ESP_MOUNTS[$i]}"
+    if [ -d "$mp/EFI/CLOVER/themes" ] && [ -f "$mp/EFI/CLOVER/config.plist" ]; then
+      ESP_STATE[$i]="ok"
+    else
+      ESP_STATE[$i]="noclover"
+      # Do not keep partitions mounted that we do not need
+      if [ "${ESP_AUTO[$i]}" = "1" ]; then
+        umount "$mp" 2>/dev/null
+        rmdir "$mp" 2>/dev/null
+        ESP_AUTO[$i]=0
+        ESP_MOUNTS[$i]=""
+      fi
+    fi
+  done
+}
+
+print_esps() {
+  local i status
+  echo "------------------------------------------"
+  echo "EFI Partitions found:"
+  for i in "${!ESP_DEVS[@]}"; do
+    case "${ESP_STATE[$i]}" in
+      ok)       status="Clover found" ;;
+      noclover) status="no Clover" ;;
+      *)        status="mount failed" ;;
+    esac
+    printf "  %d) %s (%s) - %s\n" $((i+1)) "${ESP_DEVS[$i]}" "${ESP_DESC[$i]}" "$status"
+  done
+}
+
+activate_efi() {
+  local i="$1"
+  EFI_PART="${ESP_DEVS[$i]}"
+  MOUNT_POINT="${ESP_MOUNTS[$i]}"
+  CLOVER_DIR="$MOUNT_POINT/EFI/CLOVER"
+  THEMES_DIR="$CLOVER_DIR/themes"
+  CONFIG_FILE="$CLOVER_DIR/config.plist"
+}
+
+# $1 = "start" (0 exits the script) or "menu" (0 cancels)
+# $2 = "force" to always ask, even if only one usable EFI exists
+select_efi() {
+  local mode="$1" force="$2" usable=() i choice
+  for i in "${!ESP_DEVS[@]}"; do
+    [ "${ESP_STATE[$i]}" = "ok" ] && usable+=("$i")
+  done
+
+  if [ ${#usable[@]} -eq 0 ]; then
+    print_esps
+    echo "Error: No EFI partition with a Clover installation found!"
+    return 1
+  fi
+
+  if [ ${#usable[@]} -eq 1 ] && [ "$force" != "force" ]; then
+    activate_efi "${usable[0]}"
+    return 0
+  fi
+
+  while true; do
+    print_esps
+    echo "------------------------------------------"
+    if [ "$mode" = "start" ]; then
+      read -rp "Select EFI partition number (0 to exit): " choice
+    else
+      read -rp "Select EFI partition number (0 to cancel): " choice
+    fi
+    if [ "$choice" = "0" ]; then
+      [ "$mode" = "start" ] && exit 0
+      return 2
+    fi
+    if [[ "$choice" =~ ^[0-9]+$ ]] && [ "$choice" -ge 1 ] && [ "$choice" -le ${#ESP_DEVS[@]} ] \
+       && [ "${ESP_STATE[$((choice-1))]}" = "ok" ]; then
+      activate_efi $((choice-1))
+      return 0
+    fi
+    echo "Invalid selection! Pick an EFI marked 'Clover found'."
+  done
+}
+
+# Rescan all EFI partitions; keep the current one active if it is still usable
+detect_esps_keep() {
+  local prev="$EFI_PART" i
+  detect_esps
+  for i in "${!ESP_DEVS[@]}"; do
+    if [ "${ESP_DEVS[$i]}" = "$prev" ] && [ "${ESP_STATE[$i]}" = "ok" ]; then
+      activate_efi "$i"
+      return
+    fi
+  done
+}
+
+detect_esps
+if [ ${#ESP_DEVS[@]} -eq 0 ]; then
   echo "Error: No EFI System Partition found!"
   exit 1
 fi
-
-EXISTING_MOUNT=$(lsblk -lnpo MOUNTPOINT "$EFI_PART" | grep -v "^$" | head -n 1)
-
-if [ -n "$EXISTING_MOUNT" ]; then
-  MOUNT_POINT="$EXISTING_MOUNT"
-else
-  MOUNT_POINT="$TEMP_MOUNT"
-  mkdir -p "$MOUNT_POINT"
-  if mount "$EFI_PART" "$MOUNT_POINT"; then
-    AUTO_MOUNTED=1
-  else
-    echo "Error: Failed to mount $EFI_PART!"
-    exit 1
-  fi
-fi
-
-CLOVER_DIR="$MOUNT_POINT/EFI/CLOVER"
-THEMES_DIR="$CLOVER_DIR/themes"
-CONFIG_FILE="$CLOVER_DIR/config.plist"
-
-if [ ! -d "$THEMES_DIR" ] || [ ! -f "$CONFIG_FILE" ]; then
-  echo "Error: Clover directory or config.plist not found at $CLOVER_DIR."
-  exit 1
+select_efi start || exit 1
+if [ ${#ESP_DEVS[@]} -gt 1 ]; then
+  echo "Info: Using $EFI_PART (mounted at $MOUNT_POINT)."
 fi
 
 if [ ! -d "$ARCHIVE_DIR" ]; then
@@ -87,6 +220,7 @@ while true; do
   echo "        CLOVER THEME MANAGER"
   echo "=========================================="
   echo "Current Active Theme : $CURRENT_THEME"
+  echo "EFI Partition        : $EFI_PART"
   echo "EFI Mount Point      : $MOUNT_POINT"
   echo "Theme Archive Path   : $ARCHIVE_DIR"
   echo "------------------------------------------"
@@ -95,6 +229,7 @@ while true; do
   echo "  3) Delete a theme from EFI"
   echo "  4) Reset to default (embedded) theme"
   echo "  5) Uninstall Clover Theme Manager"
+  echo "  6) Switch EFI partition"
   echo "  0) Exit"
   echo "------------------------------------------"
   read -p "Enter your choice: " main_choice
@@ -287,6 +422,12 @@ while true; do
         echo "Uninstallation canceled."
         pause_return
       fi
+      ;;
+
+    6)
+      detect_esps_keep
+      select_efi menu force
+      pause_return
       ;;
 
     0)
